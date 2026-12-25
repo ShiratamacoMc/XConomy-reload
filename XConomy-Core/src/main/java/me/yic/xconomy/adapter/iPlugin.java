@@ -22,6 +22,7 @@ public interface iPlugin {
     UUID NameToUUID(String name);
 
     boolean isSync();
+    void runTask(Runnable runnable);
     void runTaskAsynchronously(Runnable ra);
 
     void runTaskLaterAsynchronously(Runnable ra, long time);

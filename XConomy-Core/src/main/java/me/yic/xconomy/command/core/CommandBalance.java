@@ -22,6 +22,7 @@ import me.yic.xconomy.AdapterManager;
 import me.yic.xconomy.XConomyLoad;
 import me.yic.xconomy.adapter.comp.CPlayer;
 import me.yic.xconomy.adapter.comp.CSender;
+import me.yic.xconomy.data.BalanceMutationResult;
 import me.yic.xconomy.data.DataCon;
 import me.yic.xconomy.data.DataFormat;
 import me.yic.xconomy.data.syncdata.PlayerData;
@@ -167,10 +168,15 @@ public class CommandBalance extends CommandCore{
             return true;
         }
 
-        CPlayer player = sender.toPlayer();
-        BigDecimal balance = DataCon.getPlayerData(player.getUniqueId()).getBalance();
-        sendMessages(sender, PREFIX + translateColorCodes("balance")
-                .replace("%balance%", DataFormat.shown(balance)));
+        UUID uid = sender.toPlayer().getUniqueId();
+        balanceTask(sender, () -> DataCon.getPlayerData(uid), player -> {
+            if (player == null) {
+                sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
+                return;
+            }
+            sendMessages(sender, PREFIX + translateColorCodes("balance")
+                    .replace("%balance%", DataFormat.shown(player.getBalance())));
+        });
         return true;
     }
 
@@ -183,16 +189,15 @@ public class CommandBalance extends CommandCore{
             return true;
         }
 
-        PlayerData pd = DataCon.getPlayerData(targetName);
-        if (pd == null) {
-            sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
-            return true;
-        }
-
-        BigDecimal targetBalance = pd.getBalance();
-        sendMessages(sender, PREFIX + translateColorCodes("balance_other")
-                .replace("%player%", pd.getName())
-                .replace("%balance%", DataFormat.shown(targetBalance)));
+        balanceTask(sender, () -> DataCon.getPlayerData(targetName), player -> {
+            if (player == null) {
+                sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
+                return;
+            }
+            sendMessages(sender, PREFIX + translateColorCodes("balance_other")
+                    .replace("%player%", player.getName())
+                    .replace("%balance%", DataFormat.shown(player.getBalance())));
+        });
         return true;
     }
 
@@ -202,196 +207,84 @@ public class CommandBalance extends CommandCore{
     private static boolean handleSinglePlayerOperation(CSender sender, String commandName, 
                                                        String[] args, ParsedArgs parsed, 
                                                        StringBuilder reasonmessages) {
-        if (!(sender.isOp() | sender.hasPermission("xconomy.admin.give")
-                | sender.hasPermission("xconomy.admin.take") | sender.hasPermission("xconomy.admin.set"))) {
+        String operation = args[0].toLowerCase();
+        if (!(sender.isOp() || sender.hasPermission("xconomy.admin." + operation))) {
             sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
             return true;
         }
-
         if (check()) {
             sendMessages(sender, PREFIX + MessagesManager.systemMessage("<red>BC模式开启的情况下,无法在无人的服务器中使用OP命令"));
             return true;
         }
 
-        String subCommand = args[0].toLowerCase();
-        String targetName = args[1];
-        String amountStr = args[2];
-
-        BigDecimal amount = parseAmount(amountStr);
-        if (amount == null || amount.compareTo(BigDecimal.ZERO) < 0) {
+        BigDecimal amount = parseAmount(args[2]);
+        if (amount == null || amount.signum() < 0 || (amount.signum() == 0 && !operation.equals("set"))) {
             sendMessages(sender, PREFIX + translateColorCodes("invalid_amount"));
             return true;
         }
-        String amountFormatted = DataFormat.shown(amount);
-
-        // 获取玩家数据
-        PlayerData pd = DataCon.getPlayerData(targetName);
-        if (pd == null) {
-            if (targetName.length() > 25) {
-                try {
-                    UUID uuid = UUID.fromString(targetName);
-                    pd = DataCon.getPlayerData(uuid);
-                } catch (Exception ignored) {
-                }
-            }
-            if (pd == null) {
-                sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
-                return true;
-            }
-        }
-
-        CPlayer target = AdapterManager.PLUGIN.getplayer(pd);
-        UUID targetUUID = pd.getUniqueId();
-        String realname = pd.getName();
-
         String senderName = sender.isPlayer() ? sender.getName() : translateColorCodes("console_name");
-        String com = "[" + senderName + "] " + commandName + " " + subCommand + " " + realname + " " + amount;
-        if (reasonmessages != null) {
-            com += " " + reasonmessages;
-        }
+        Boolean add = operation.equals("set") ? null : operation.equals("give");
+        withPlayer(sender, args[1], true, player -> {
+            UUID uid = player.getUniqueId();
+            String command = "[" + senderName + "] " + commandName + " " + operation + " "
+                    + player.getName() + " " + amount + (reasonmessages == null ? "" : " " + reasonmessages);
+            balanceTask(sender, () -> DataCon.changePlayerDataConfirmed(
+                    "ADMIN_COMMAND", uid, amount, add, command, reasonmessages),
+                    result -> reportChange(sender, player, operation, amount, parsed, reasonmessages, result), uid);
+        });
+        return true;
+    }
 
-        switch (subCommand) {
-            case "give": {
-                if (!(sender.isOp() | sender.hasPermission("xconomy.admin.give"))) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
-                    return true;
-                }
-
-                if (amount.compareTo(BigDecimal.ZERO) <= 0) {
-                    sendMessages(sender, PREFIX + translateColorCodes("invalid_amount"));
-                    return true;
-                }
-
-                BigDecimal bal = pd.getBalance();
-                if (DataFormat.isMAX(bal.add(amount))) {
+    private static void reportChange(CSender sender, PlayerData player, String operation, BigDecimal amount,
+                                     ParsedArgs parsed, StringBuilder reason, BalanceMutationResult result) {
+        String realname = player.getName();
+        String amountFormatted = DataFormat.shown(amount);
+        if (!result.isSuccess()) {
+            switch (result.getStatus()) {
+                case INSUFFICIENT_FUNDS:
+                    sendMessages(sender, PREFIX + translateColorCodes("money_take_fail")
+                            .replace("%player%", realname).replace("%amount%", amountFormatted));
+                    break;
+                case MAX_BALANCE:
                     sendMessages(sender, PREFIX + translateColorCodes("over_maxnumber"));
-                    if (target != null) {
+                    CPlayer target = AdapterManager.PLUGIN.getplayer(player);
+                    if (target.isOnline()) {
                         sendMessages(target, PREFIX + translateColorCodes("over_maxnumber_receive"));
                     }
-                    return true;
-                }
-
-                BigDecimal newbalance = DataCon.changeplayerdata("ADMIN_COMMAND", targetUUID, amount, true, com, reasonmessages);
-
-                if (!parsed.quiet) {
-                    sendMessages(sender, PREFIX + translateColorCodes("money_give")
-                            .replace("%player%", realname)
-                            .replace("%amount%", amountFormatted));
-                }
-
-                if (!parsed.silent && !parsed.quiet) {
-                    String message;
-                    if (reasonmessages != null && reasonmessages.length() > 0) {
-                        message = PREFIX + reasonmessages;
-                    } else if (checkMessage("money_give_receive")) {
-                        message = PREFIX + translateColorCodes("money_give_receive")
-                                .replace("%player%", realname)
-                                .replace("%amount%", amountFormatted)
-                                .replace("%balance%", DataFormat.shown(newbalance));
-                    } else {
-                        break;
-                    }
-
-                    if (!target.isOnline()) {
-                        broadcastSendMessage(false, pd, message);
-                    } else {
-                        target.sendMessage(message);
-                    }
-                }
-                break;
+                    break;
+                case NOT_FOUND:
+                    sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
+                    break;
+                default:
+                    balanceError(sender);
             }
-
-            case "take": {
-                if (!(sender.isOp() | sender.hasPermission("xconomy.admin.take"))) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
-                    return true;
-                }
-
-                if (amount.compareTo(BigDecimal.ZERO) <= 0) {
-                    sendMessages(sender, PREFIX + translateColorCodes("invalid_amount"));
-                    return true;
-                }
-
-                BigDecimal bal = pd.getBalance();
-                if (bal.compareTo(amount) < 0) {
-                    sendMessages(sender, PREFIX + translateColorCodes("money_take_fail")
-                            .replace("%player%", realname)
-                            .replace("%amount%", amountFormatted));
-                    return true;
-                }
-
-                BigDecimal newbalance = DataCon.changeplayerdata("ADMIN_COMMAND", targetUUID, amount, false, com, reasonmessages);
-
-                if (!parsed.quiet) {
-                    sendMessages(sender, PREFIX + translateColorCodes("money_take")
-                            .replace("%player%", realname)
-                            .replace("%amount%", amountFormatted));
-                }
-
-                if (!parsed.silent && !parsed.quiet) {
-                    String mess;
-                    if (reasonmessages != null && reasonmessages.length() > 0) {
-                        mess = PREFIX + reasonmessages;
-                    } else if (checkMessage("money_take_receive")) {
-                        mess = PREFIX + translateColorCodes("money_take_receive")
-                                .replace("%player%", realname)
-                                .replace("%amount%", amountFormatted)
-                                .replace("%balance%", DataFormat.shown(newbalance));
-                    } else {
-                        break;
-                    }
-
-                    if (!target.isOnline()) {
-                        broadcastSendMessage(false, pd, mess);
-                    } else {
-                        target.sendMessage(mess);
-                    }
-                }
-                break;
-            }
-
-            case "set": {
-                if (!(sender.isOp() | sender.hasPermission("xconomy.admin.set"))) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
-                    return true;
-                }
-
-                BigDecimal newbalance = DataCon.changeplayerdata("ADMIN_COMMAND", targetUUID, amount, null, com, reasonmessages);
-
-                if (!parsed.quiet) {
-                    sendMessages(sender, PREFIX + translateColorCodes("money_set")
-                            .replace("%player%", realname)
-                            .replace("%amount%", amountFormatted));
-                }
-
-                if (!parsed.silent && !parsed.quiet) {
-                    String mess;
-                    if (reasonmessages != null && reasonmessages.length() > 0) {
-                        mess = PREFIX + reasonmessages;
-                    } else if (checkMessage("money_set_receive")) {
-                        mess = PREFIX + translateColorCodes("money_set_receive")
-                                .replace("%player%", realname)
-                                .replace("%amount%", amountFormatted)
-                                .replace("%balance%", DataFormat.shown(newbalance));
-                    } else {
-                        break;
-                    }
-
-                    if (!target.isOnline()) {
-                        broadcastSendMessage(false, pd, mess);
-                    } else {
-                        target.sendMessage(mess);
-                    }
-                }
-                break;
-            }
-
-            default: {
-                sendUsage(sender, "usage_balance_subcommand", "%command%", commandName);
-                break;
-            }
+            return;
         }
-        return true;
+
+        String key = "money_" + operation;
+        if (!parsed.quiet) {
+            sendMessages(sender, PREFIX + translateColorCodes(key)
+                    .replace("%player%", realname).replace("%amount%", amountFormatted));
+        }
+        if (parsed.silent || parsed.quiet) {
+            return;
+        }
+        String message;
+        if (reason != null && reason.length() > 0) {
+            message = PREFIX + reason;
+        } else if (checkMessage(key + "_receive")) {
+            message = PREFIX + translateColorCodes(key + "_receive")
+                    .replace("%player%", realname).replace("%amount%", amountFormatted)
+                    .replace("%balance%", DataFormat.shown(result.getBalance()));
+        } else {
+            return;
+        }
+        CPlayer target = AdapterManager.PLUGIN.getplayer(player);
+        if (target.isOnline()) {
+            target.sendMessage(message);
+        } else {
+            broadcastSendMessage(false, player, message);
+        }
     }
 
     /**
@@ -465,71 +358,26 @@ public class CommandBalance extends CommandCore{
             com += " " + reasonmessages;
         }
 
-        switch (subCommand) {
-            case "give": {
-                if (!(sender.isOp() | sender.hasPermission("xconomy.admin.give"))) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
-                    return true;
-                }
-
-                DataCon.changeallplayerdata(scope, "ADMIN_COMMAND", amount, true, com, reasonmessages);
-                sendMessages(sender, PREFIX + translateColorCodes("money_give")
-                        .replace("%player%", target)
-                        .replace("%amount%", amountFormatted));
-
-                if (reasonmessages != null && reasonmessages.length() > 0) {
-                    String message = PREFIX + reasonmessages;
-                    AdapterManager.PLUGIN.broadcastMessage(message);
-                    broadcastSendMessage(true, null, message);
-                }
-                break;
-            }
-
-            case "take": {
-                if (!(sender.isOp() | sender.hasPermission("xconomy.admin.take"))) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
-                    return true;
-                }
-
-                DataCon.changeallplayerdata(scope, "ADMIN_COMMAND", amount, false, com, reasonmessages);
-                sendMessages(sender, PREFIX + translateColorCodes("money_take")
-                        .replace("%player%", target)
-                        .replace("%amount%", amountFormatted));
-
-                if (reasonmessages != null && reasonmessages.length() > 0) {
-                    String message = PREFIX + reasonmessages;
-                    AdapterManager.PLUGIN.broadcastMessage(message);
-                    broadcastSendMessage(true, null, message);
-                }
-                break;
-            }
-
-            case "set": {
-                if (!(sender.isOp() | sender.hasPermission("xconomy.admin.set"))) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
-                    return true;
-                }
-
-                DataCon.changeallplayerdata(scope, "ADMIN_COMMAND", amount, null, com, reasonmessages);
-                sendMessages(sender, PREFIX + translateColorCodes("money_set")
-                        .replace("%player%", target)
-                        .replace("%amount%", amountFormatted));
-
-                if (reasonmessages != null && reasonmessages.length() > 0) {
-                    String message = PREFIX + reasonmessages;
-                    AdapterManager.PLUGIN.broadcastMessage(message);
-                    broadcastSendMessage(true, null, message);
-                }
-                break;
-            }
-
-            default: {
-                sendUsage(sender, "usage_balance_subcommand", "%command%", commandName);
-                break;
-            }
+        if (!(sender.isOp() || sender.hasPermission("xconomy.admin." + subCommand))) {
+            sendMessages(sender, PREFIX + translateColorCodes("no_permission"));
+            return true;
         }
-
+        Boolean add = subCommand.equals("set") ? null : subCommand.equals("give");
+        String reason = reasonmessages == null ? "" : reasonmessages.toString();
+        DataCon.changeallplayerdata(scope, "ADMIN_COMMAND", amount, add, com, reasonmessages, saved -> {
+            if (!saved) {
+                balanceError(sender);
+                return;
+            }
+            sendMessages(sender, PREFIX + translateColorCodes("money_" + subCommand)
+                    .replace("%player%", target)
+                    .replace("%amount%", amountFormatted));
+            if (!reason.isEmpty()) {
+                String message = PREFIX + reason;
+                AdapterManager.PLUGIN.broadcastMessage(message);
+                broadcastSendMessage(true, null, message);
+            }
+        });
         return true;
     }
-
 }

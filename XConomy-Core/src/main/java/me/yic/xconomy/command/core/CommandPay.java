@@ -81,80 +81,51 @@ public class CommandPay extends CommandCore{
             return true;
         }
 
-        BigDecimal taxamount = amount.multiply(XConomyLoad.Config.PAYMENT_TAX);
-
-        //Cache.refreshFromCache(sender.toPlayer().getUniqueId());
-
-        String amountFormatted = DataFormat.shown(amount);
-        String taxamountFormatted = DataFormat.shown(taxamount);
-        BigDecimal bal_sender = DataCon.getPlayerData(sender.toPlayer().getUniqueId()).getBalance();
-
-        if (bal_sender.compareTo(taxamount) < 0) {
-            sendMessages(sender, PREFIX + translateColorCodes("pay_fail")
-                    .replace("%amount%", taxamountFormatted));
-            return true;
-        }
-
-        PlayerData pd = DataCon.getPlayerData(args[0]);
-        if (pd == null) {
-            sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
-            return true;
-        }
-
-        CPlayer target = AdapterManager.PLUGIN.getplayer(pd);
-        UUID targetUUID = pd.getUniqueId();
-        String realname = pd.getName();
-        if (PermissionINFO.getRPaymentPermission(targetUUID)) {
-            if (AdapterManager.foundvaultOfflinePermManager) {
-                if (!ReceivePerCheck.hasreceivepermission(target, targetUUID)) {
-                    sendMessages(sender, PREFIX + translateColorCodes("no_receive_permission"));
-                    return true;
-                }
-            }
-        } else {
-            sendMessages(sender, PREFIX + translateColorCodes("no_receive_permission"));
-            return true;
-        }
-
-        //Cache.refreshFromCache(targetUUID);
-
-        BigDecimal bal_target = pd.getBalance();
-        if (DataFormat.isMAX(bal_target.add(amount))) {
-            sendMessages(sender, PREFIX + translateColorCodes("over_maxnumber"));
-            return true;
-        }
-
-        String com = commandName + " " + args[0] + " " + amount;
         UUID senderUid = sender.toPlayer().getUniqueId();
-        
-        BalanceTransferResult transferResult = DataCon.transferPlayerData(
-                senderUid, targetUUID, taxamount, amount, com);
-        if (!transferResult.isSuccess()) {
-            if (transferResult.getStatus() == BalanceMutationResult.Status.MAX_BALANCE) {
-                sendMessages(sender, PREFIX + translateColorCodes("over_maxnumber"));
-            } else {
-                sendMessages(sender, PREFIX + translateColorCodes("pay_fail")
-                        .replace("%amount%", taxamountFormatted));
+        BigDecimal taxamount = amount.multiply(XConomyLoad.Config.PAYMENT_TAX);
+        String command = commandName + " " + args[0] + " " + amount;
+        withPlayer(sender, args[0], false, player -> {
+            UUID targetUid = player.getUniqueId();
+            if (!PermissionINFO.getRPaymentPermission(targetUid)
+                    || (AdapterManager.foundvaultOfflinePermManager
+                    && !ReceivePerCheck.hasreceivepermission(AdapterManager.PLUGIN.getplayer(player), targetUid))) {
+                sendMessages(sender, PREFIX + translateColorCodes("no_receive_permission"));
+                return;
             }
-            return true;
-        }
-
-        sendMessages(sender, PREFIX + translateColorCodes("pay")
-                .replace("%player%", realname)
-                .replace("%amount%", amountFormatted));
-
-        String mess = PREFIX + translateColorCodes("pay_receive")
-                .replace("%player%", sender.getName())
-                .replace("%amount%", amountFormatted);
-
-        if (!target.isOnline()) {
-            broadcastSendMessage(false, pd, mess);
-            return true;
-        }
-
-        target.sendMessage(mess);
+            balanceTask(sender, () -> DataCon.transferPlayerData(senderUid, targetUid, taxamount, amount, command),
+                    result -> reportTransfer(sender, player, amount, taxamount, result), senderUid, targetUid);
+        });
         return true;
     }
 
+    private static void reportTransfer(CSender sender, PlayerData player, BigDecimal amount, BigDecimal taxamount,
+                                       BalanceTransferResult result) {
+        if (!result.isSuccess()) {
+            if (result.getStatus() == BalanceMutationResult.Status.MAX_BALANCE) {
+                sendMessages(sender, PREFIX + translateColorCodes("over_maxnumber"));
+            } else if (result.getStatus() == BalanceMutationResult.Status.INSUFFICIENT_FUNDS) {
+                sendMessages(sender, PREFIX + translateColorCodes("pay_fail")
+                        .replace("%amount%", DataFormat.shown(taxamount)));
+            } else if (result.getStatus() == BalanceMutationResult.Status.NOT_FOUND) {
+                sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
+            } else {
+                balanceError(sender);
+            }
+            return;
+        }
 
+        String amountFormatted = DataFormat.shown(amount);
+        sendMessages(sender, PREFIX + translateColorCodes("pay")
+                .replace("%player%", player.getName())
+                .replace("%amount%", amountFormatted));
+        String message = PREFIX + translateColorCodes("pay_receive")
+                .replace("%player%", sender.getName())
+                .replace("%amount%", amountFormatted);
+        CPlayer target = AdapterManager.PLUGIN.getplayer(player);
+        if (target.isOnline()) {
+            target.sendMessage(message);
+        } else {
+            broadcastSendMessage(false, player, message);
+        }
+    }
 }

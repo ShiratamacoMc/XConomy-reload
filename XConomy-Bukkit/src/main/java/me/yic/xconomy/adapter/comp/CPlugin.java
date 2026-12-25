@@ -70,6 +70,11 @@ public class CPlugin implements iPlugin {
         return Bukkit.isPrimaryThread();
     }
     @Override
+    public void runTask(Runnable runnable) {
+        Bukkit.getScheduler().runTask(XConomy.getInstance(), runnable);
+    }
+
+    @Override
     public void runTaskAsynchronously(Runnable ra) {
         Bukkit.getScheduler().runTaskAsynchronously(XConomy.getInstance(), ra);
     }

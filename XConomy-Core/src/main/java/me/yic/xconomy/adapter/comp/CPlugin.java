@@ -43,6 +43,11 @@ public class CPlugin implements iPlugin {
         return false;
     }
     @Override
+    public void runTask(Runnable runnable) {
+        runnable.run();
+    }
+
+    @Override
     public void runTaskAsynchronously(Runnable ra) {
 
     }

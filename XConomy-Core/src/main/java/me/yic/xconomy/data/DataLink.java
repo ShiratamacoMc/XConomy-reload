@@ -22,6 +22,7 @@ import me.yic.xconomy.AdapterManager;
 import me.yic.xconomy.XConomy;
 import me.yic.xconomy.XConomyLoad;
 import me.yic.xconomy.adapter.comp.CPlayer;
+import me.yic.xconomy.data.caches.Cache;
 import me.yic.xconomy.data.redis.RedisThread;
 import me.yic.xconomy.data.sql.*;
 import me.yic.xconomy.data.syncdata.PlayerData;
@@ -34,6 +35,8 @@ import java.io.File;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
 
 @SuppressWarnings("unused")
 public class DataLink{
@@ -187,14 +190,25 @@ public class DataLink{
     }
 
     public static void saveall(String targettype, BigDecimal amount, Boolean isAdd, RecordInfo ri) {
-        AdapterManager.runTaskAsynchronously(() -> {
-            if (targettype.equalsIgnoreCase("all")) {
-                SQL.saveall(targettype, null, amount, isAdd, ri);
-            } else if (targettype.equalsIgnoreCase("online")) {
-                List<UUID> ol = AdapterManager.PLUGIN.getOnlinePlayersUUIDs();
-                SQL.saveall(targettype, ol, amount, isAdd, ri);
-            }
+        saveAllAsync(targettype, amount, isAdd, ri).exceptionally(error -> {
+            error.printStackTrace();
+            return false;
         });
+    }
+
+    static CompletableFuture<Boolean> saveAllAsync(String targettype, BigDecimal amount, Boolean isAdd, RecordInfo ri) {
+        List<UUID> online = targettype.equalsIgnoreCase("online") ? AdapterManager.PLUGIN.getOnlinePlayersUUIDs() : null;
+        Supplier<Boolean> update = () -> {
+            boolean saved = SQL.saveall(targettype, online, amount, isAdd, ri);
+            if (saved) {
+                Cache.clearCache();
+            }
+            return saved;
+        };
+        if (XConomyLoad.DConfig.isPostgreSQL()) {
+            return DataCon.POSTGRES.submitBatch(update);
+        }
+        return CompletableFuture.supplyAsync(update, AdapterManager::runTaskAsynchronously);
     }
 
     public static void saveNonPlayer(String account, BigDecimal amount,

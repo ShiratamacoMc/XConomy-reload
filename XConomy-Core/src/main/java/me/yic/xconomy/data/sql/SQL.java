@@ -584,51 +584,41 @@ public class SQL {
     //    database.closeHikariConnection(connection);
     //}
 
-    public static void saveall(String targettype, List<UUID> players, BigDecimal amount, Boolean isAdd,
-                               RecordInfo ri) {
-        if (DataMigration.isRunning()) {
-            return;
+    public static boolean saveall(String targettype, List<UUID> players, BigDecimal amount, Boolean isAdd,
+                                  RecordInfo ri) {
+        boolean online = targettype.equalsIgnoreCase("online");
+        if (DataMigration.isRunning() || (online && (players == null || players.isEmpty()))) {
+            return false;
         }
-        if (targettype.equalsIgnoreCase("online") && (players == null || players.isEmpty())) {
-            return;
+        if (!online && !targettype.equalsIgnoreCase("all")) {
+            return false;
         }
 
         Connection connection = database.getConnectionAndCheck();
-        try {
-            String balanceUpdate;
-            if (isAdd == null) {
-                balanceUpdate = "balance = ?";
-            } else if (isAdd) {
-                balanceUpdate = "balance = balance + ?";
-            } else {
-                balanceUpdate = "balance = balance - ?";
-            }
-
-            if (targettype.equalsIgnoreCase("all")) {
-                PreparedStatement statement = connection.prepareStatement(
-                        "update " + tableName + " set " + balanceUpdate);
-                statement.setBigDecimal(1, amount);
-                statement.executeUpdate();
-                statement.close();
-            } else if (targettype.equalsIgnoreCase("online")) {
-                String placeholders = String.join(", ", Collections.nCopies(players.size(), "?"));
-                PreparedStatement statement = connection.prepareStatement(
-                        "update " + tableName + " set " + balanceUpdate
-                                + " where UID in (" + placeholders + ")");
-                statement.setBigDecimal(1, amount);
+        if (connection == null) {
+            return false;
+        }
+        String update = isAdd == null ? "?" : isAdd ? "balance + ?" : "balance - ?";
+        String filter = online ? " where UID in (" + String.join(", ", Collections.nCopies(players.size(), "?")) + ")" : "";
+        try (PreparedStatement statement = connection.prepareStatement(
+                "update " + tableName + " set balance = " + update + filter)) {
+            statement.setBigDecimal(1, amount);
+            if (online) {
                 for (int i = 0; i < players.size(); i++) {
                     statement.setString(i + 2, players.get(i).toString());
                 }
-                statement.executeUpdate();
-                statement.close();
             }
+            statement.executeUpdate();
+            if (ri != null) {
+                record(connection, null, isAdd, amount, BigDecimal.ZERO, ri);
+            }
+            return true;
         } catch (SQLException e) {
             e.printStackTrace();
+            return false;
+        } finally {
+            database.closeHikariConnection(connection);
         }
-        if (ri != null) {
-            record(connection, null, isAdd, amount, BigDecimal.ZERO, ri);
-        }
-        database.closeHikariConnection(connection);
     }
 
     public static void saveNonPlayer(String account, BigDecimal amount,

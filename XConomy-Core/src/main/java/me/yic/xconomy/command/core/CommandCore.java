@@ -40,6 +40,8 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class CommandCore {
 
@@ -204,6 +206,59 @@ public class CommandCore {
         }
 
         return true;
+    }
+
+    // Keep permission checks, player lookups through the platform and messages
+    // on the server scheduler, including when a database lookup misses the cache.
+    protected static void withPlayer(CSender sender, String name, boolean allowUuid, Consumer<PlayerData> next) {
+        if (!XConomyLoad.Config.DISABLE_CACHE) {
+            PlayerData cached = Cache.getDataFromCache(name);
+            if (cached != null) {
+                next.accept(cached);
+                return;
+            }
+        }
+        balanceTask(sender, () -> {
+            PlayerData player = DataCon.getPlayerData(name);
+            if (player == null && allowUuid && name.length() > 25) {
+                try {
+                    player = DataCon.getPlayerData(UUID.fromString(name));
+                } catch (IllegalArgumentException ignored) {
+                    // Not a UUID.
+                }
+            }
+            return player;
+        }, player -> {
+            if (player == null) {
+                sendMessages(sender, PREFIX + translateColorCodes(MessageConfig.NO_ACCOUNT));
+            } else {
+                next.accept(player);
+            }
+        });
+    }
+
+    protected static <T> void balanceTask(CSender sender, Supplier<T> task, Consumer<T> reply, UUID... accounts) {
+        if (!XConomyLoad.DConfig.isPostgreSQL()) {
+            reply.accept(task.get());
+            return;
+        }
+        DataCon.POSTGRES.submit(task, accounts).whenComplete((result, error) -> {
+            if (error != null) {
+                error.printStackTrace();
+            }
+            AdapterManager.PLUGIN.runTask(() -> {
+                if (error != null) {
+                    balanceError(sender);
+                } else {
+                    reply.accept(result);
+                }
+            });
+        });
+    }
+
+    protected static void balanceError(CSender sender) {
+        sendMessages(sender, PREFIX + "<red>" + MessagesManager.systemMessage("连接异常")
+                .replace("%type%", "Database"));
     }
 
     protected static boolean isDouble(String s) {

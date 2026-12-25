@@ -38,10 +38,12 @@ import me.yic.xconomy.utils.SendPluginMessage;
 
 import java.math.BigDecimal;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
+import java.util.function.Consumer;
 
 public class DataCon {
+    public static final PostgresBalanceQueue POSTGRES =
+            new PostgresBalanceQueue(message -> XConomy.getInstance().logger(null, 1, message));
+
     private static final Object[] ACCOUNT_LOCKS = new Object[256];
 
     static {
@@ -143,6 +145,35 @@ public class DataCon {
     public static BalanceMutationResult changePlayerData(final String type, final UUID uid,
                                                          final BigDecimal amount, final Boolean isAdd,
                                                          final String command, final Object comment) {
+        if (XConomyLoad.DConfig.canasync && XConomyLoad.DConfig.isPostgreSQL()
+                && !XConomyLoad.getSyncData_Enable()) {
+            PlayerData pd = getPlayerData(uid);
+            if (pd == null) {
+                return BalanceMutationResult.failure(BalanceMutationResult.Status.NOT_FOUND, BigDecimal.ZERO);
+            }
+            RecordInfo record = createRecordInfo(type, pd.getUniqueId(), isAdd, command, comment);
+            BigDecimal before = pd.getBalance();
+            BalanceMutationResult accepted = POSTGRES.saveCached(pd, isAdd, amount,
+                    snapshot -> persist(snapshot, isAdd, amount, record));
+            if (accepted.isSuccess()) {
+                CallAPI.CallPlayerAccountEvent(pd.getUniqueId(), pd.getName(), before, amount, isAdd, record);
+            }
+            return accepted;
+        }
+        return changePlayerDataConfirmed(type, uid, amount, isAdd, command, comment);
+    }
+
+    private static BalanceMutationResult persist(PlayerData player, Boolean isAdd, BigDecimal amount, RecordInfo record) {
+        prepareTrace(isAdd, record);
+        BalanceMutationResult result = DataLink.save(player, isAdd, amount, record);
+        if (result.isSuccess()) {
+            recordLastIncome(isAdd, record, result.getTransactionId());
+        }
+        return result;
+    }
+
+    public static BalanceMutationResult changePlayerDataConfirmed(String type, UUID uid, BigDecimal amount,
+                                                                  Boolean isAdd, String command, Object comment) {
         synchronized (getAccountLock(uid)) {
             PlayerData pd = getPlayerData(uid);
             if (pd == null) {
@@ -151,12 +182,16 @@ public class DataCon {
 
             UUID accountUid = pd.getUniqueId();
             BigDecimal oldBalance = pd.getBalance();
+            if (Boolean.FALSE.equals(isAdd) && oldBalance.compareTo(amount) < 0) {
+                return BalanceMutationResult.failure(BalanceMutationResult.Status.INSUFFICIENT_FUNDS, oldBalance);
+            }
+            if (Boolean.TRUE.equals(isAdd) && DataFormat.isMAX(oldBalance.add(amount))) {
+                return BalanceMutationResult.failure(BalanceMutationResult.Status.MAX_BALANCE, oldBalance);
+            }
             RecordInfo recordInfo = createRecordInfo(type, accountUid, isAdd, command, comment);
             CallAPI.CallPlayerAccountEvent(accountUid, pd.getName(), oldBalance, amount, isAdd, recordInfo);
 
-            BalanceMutationResult result = executeMutation(
-                    () -> DataLink.save(pd, isAdd, amount, recordInfo),
-                    BalanceMutationResult.failure(BalanceMutationResult.Status.DATABASE_ERROR, oldBalance));
+            BalanceMutationResult result = persist(pd, isAdd, amount, recordInfo);
 
             if (!result.isSuccess()) {
                 if (result.getStatus() != BalanceMutationResult.Status.DATABASE_ERROR
@@ -167,9 +202,8 @@ public class DataCon {
             }
 
             Cache.updateIntoCache(accountUid, pd, result.getBalance(), oldBalance);
-            recordLastIncome(isAdd, recordInfo, result.getTransactionId());
             if (XConomyLoad.getSyncData_Enable()) {
-                SendMessTask(pd);
+                syncBalance(pd, oldBalance);
             }
             return result;
         }
@@ -207,6 +241,14 @@ public class DataCon {
 
         BigDecimal oldSenderBalance = sender.getBalance();
         BigDecimal oldTargetBalance = target.getBalance();
+        if (oldSenderBalance.compareTo(senderAmount) < 0) {
+            return BalanceTransferResult.failure(BalanceMutationResult.Status.INSUFFICIENT_FUNDS,
+                    oldSenderBalance, oldTargetBalance);
+        }
+        if (DataFormat.isMAX(oldTargetBalance.add(targetAmount))) {
+            return BalanceTransferResult.failure(BalanceMutationResult.Status.MAX_BALANCE,
+                    oldSenderBalance, oldTargetBalance);
+        }
         RecordInfo senderRecord = createRecordInfo("PLAYER_COMMAND", senderUid, false, command,
                 "PAY_SEND:" + targetUid);
         RecordInfo targetRecord = createRecordInfo("PLAYER_COMMAND", targetUid, true, command,
@@ -217,10 +259,10 @@ public class DataCon {
         CallAPI.CallPlayerAccountEvent(targetUid, target.getName(), oldTargetBalance,
                 targetAmount, true, targetRecord);
 
-        BalanceTransferResult result = executeTransfer(() -> DataLink.transfer(sender, target,
-                senderAmount, targetAmount, senderRecord, targetRecord),
-                BalanceTransferResult.failure(BalanceMutationResult.Status.DATABASE_ERROR,
-                        oldSenderBalance, oldTargetBalance));
+        prepareTrace(false, senderRecord);
+        prepareTrace(true, targetRecord);
+        BalanceTransferResult result = DataLink.transfer(sender, target,
+                senderAmount, targetAmount, senderRecord, targetRecord);
 
         if (!result.isSuccess()) {
             if (result.getStatus() != BalanceMutationResult.Status.DATABASE_ERROR) {
@@ -234,10 +276,20 @@ public class DataCon {
         Cache.updateIntoCache(targetUid, target, result.getTargetBalance(), oldTargetBalance);
         recordLastIncome(true, targetRecord, result.getTargetTransactionId());
         if (XConomyLoad.getSyncData_Enable()) {
-            SendMessTask(sender);
-            SendMessTask(target);
+            syncBalance(sender, oldSenderBalance);
+            syncBalance(target, oldTargetBalance);
         }
         return result;
+    }
+
+    private static void syncBalance(PlayerData player, BigDecimal oldBalance) {
+        if (XConomyLoad.Config.SYNCDATA_TYPE == SyncChannalType.BUNGEECORD && !AdapterManager.checkisMainThread()) {
+            PlayerData snapshot = new PlayerData(player.getUniqueId(), player.getName(), player.getBalance());
+            snapshot.setVerifyBalance(oldBalance);
+            AdapterManager.PLUGIN.runTask(() -> SendMessTask(snapshot));
+        } else {
+            SendMessTask(player);
+        }
     }
 
     private static RecordInfo createRecordInfo(String type, UUID uid, Boolean isAdd,
@@ -271,50 +323,20 @@ public class DataCon {
             }
         }
 
-        if (XConomyLoad.isTransactionTrackingEnabled() && isAdd != null) {
-            Long parentId = null;
-            if (isAdd && recordInfo.getFromUid() != null) {
-                parentId = TraceManager.getLastIncome(recordInfo.getFromUid());
-            } else if (!isAdd && recordInfo.getFromUid() != null) {
-                parentId = TraceManager.getLastIncome(uid);
-            }
-            recordInfo.withTraceInfo(TraceManager.generateTraceId(), parentId);
-        }
         return recordInfo;
+    }
+
+    private static void prepareTrace(Boolean isAdd, RecordInfo record) {
+        if (XConomyLoad.isTransactionTrackingEnabled() && isAdd != null) {
+            // Cache misses query the record table. Resolve the parent in write order.
+            record.withTraceInfo(TraceManager.generateTraceId(), TraceManager.getLastIncome(record.getFromUid()));
+        }
     }
 
     private static void recordLastIncome(Boolean isAdd, RecordInfo recordInfo, Long transactionId) {
         if (XConomyLoad.isTransactionTrackingEnabled() && transactionId != null
                 && Boolean.TRUE.equals(isAdd) && recordInfo.getToUid() != null) {
             TraceManager.recordLastIncome(recordInfo.getToUid(), transactionId);
-        }
-    }
-
-    private static BalanceMutationResult executeMutation(
-            java.util.function.Supplier<BalanceMutationResult> operation,
-            BalanceMutationResult failure) {
-        try {
-            if (XConomyLoad.DConfig.canasync && AdapterManager.checkisMainThread()) {
-                return CompletableFuture.supplyAsync(operation).join();
-            }
-            return operation.get();
-        } catch (CompletionException exception) {
-            exception.printStackTrace();
-            return failure;
-        }
-    }
-
-    private static BalanceTransferResult executeTransfer(
-            java.util.function.Supplier<BalanceTransferResult> operation,
-            BalanceTransferResult failure) {
-        try {
-            if (XConomyLoad.DConfig.canasync && AdapterManager.checkisMainThread()) {
-                return CompletableFuture.supplyAsync(operation).join();
-            }
-            return operation.get();
-        } catch (CompletionException exception) {
-            exception.printStackTrace();
-            return failure;
         }
     }
 
@@ -351,24 +373,26 @@ public class DataCon {
         }
     }
 
-    public static void changeallplayerdata(String targettype, String type, BigDecimal amount, Boolean isAdd, String command, StringBuilder comment) {
-        Cache.clearCache();
+    public static void changeallplayerdata(String targettype, String type, BigDecimal amount, Boolean isAdd,
+                                           String command, StringBuilder comment) {
+        changeallplayerdata(targettype, type, amount, isAdd, command, comment, ignored -> {});
+    }
 
+    public static void changeallplayerdata(String targettype, String type, BigDecimal amount, Boolean isAdd,
+                                           String command, StringBuilder comment, Consumer<Boolean> reply) {
         RecordInfo ri = new RecordInfo(type, command, comment);
-
-        if (XConomyLoad.DConfig.canasync && AdapterManager.checkisMainThread()) {
-            AdapterManager.runTaskAsynchronously(() -> DataLink.saveall(targettype, amount, isAdd, ri));
-        } else {
-            DataLink.saveall(targettype, amount, isAdd, ri);
-        }
-
-        boolean isallbool = targettype.equals("all");
-        //if (targettype.equals("all")) {
-        //} else
-
-        if (XConomyLoad.getSyncData_Enable()) {
-            SendMessTask(new SyncBalanceAll(isallbool, isAdd, amount));
-        }
+        DataLink.saveAllAsync(targettype, amount, isAdd, ri).whenComplete((success, error) -> {
+            if (error != null) {
+                error.printStackTrace();
+            }
+            AdapterManager.PLUGIN.runTask(() -> {
+                boolean saved = error == null && Boolean.TRUE.equals(success);
+                if (saved && XConomyLoad.getSyncData_Enable()) {
+                    SendMessTask(new SyncBalanceAll(targettype.equalsIgnoreCase("all"), isAdd, amount));
+                }
+                reply.accept(saved);
+            });
+        });
     }
 
     public static void baltop() {
