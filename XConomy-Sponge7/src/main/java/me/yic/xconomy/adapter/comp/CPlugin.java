@@ -78,6 +78,11 @@ public class CPlugin implements iPlugin {
         return Thread.currentThread().getName().equalsIgnoreCase("Server thread");
     }
     @Override
+    public void runTask(Runnable runnable) {
+        Sponge.getScheduler().createSyncExecutor(XConomy.getInstance()).execute(runnable);
+    }
+
+    @Override
     public void runTaskAsynchronously(Runnable runnable) {
         Sponge.getScheduler().createAsyncExecutor(XConomy.getInstance()).execute(runnable);
     }
