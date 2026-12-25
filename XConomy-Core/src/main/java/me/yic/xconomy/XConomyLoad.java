@@ -78,6 +78,7 @@ public class XConomyLoad{
     }
 
     public static void Unload() {
+        DataCon.POSTGRES.shutdown();
         if (Config.SYNCDATA_TYPE.equals(SyncChannalType.BUNGEECORD)) {
             AdapterManager.PLUGIN.unregisterIncomingPluginChannel("xconomy:aca", "me.yic.xconomy.listeners.SPsync");
             AdapterManager.PLUGIN.unregisterOutgoingPluginChannel("xconomy:acb");

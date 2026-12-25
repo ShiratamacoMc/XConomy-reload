@@ -158,9 +158,15 @@ public class DataMigration {
             callback.onError("源数据库和目标数据库类型相同，无法进行迁移");
             return false;
         }
-        if (!RUNNING.compareAndSet(false, true)) {
-            callback.onError("已有迁移任务正在运行");
-            return false;
+        synchronized (DataCon.POSTGRES) {
+            if (!DataCon.POSTGRES.isIdle()) {
+                callback.onError("仍有余额操作等待数据库确认，请稍后重试");
+                return false;
+            }
+            if (!RUNNING.compareAndSet(false, true)) {
+                callback.onError("已有迁移任务正在运行");
+                return false;
+            }
         }
 
         Connection sourceConnection = null;

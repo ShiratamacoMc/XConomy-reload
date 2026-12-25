@@ -104,7 +104,7 @@ public class Cache {
                 u = uuids.get(((String) key));
             }
         }
-        return pds.get(u);
+        return u == null ? null : pds.get(u);
     }
 
     public static void deleteDataFromCache(final UUID key) {
@@ -128,10 +128,11 @@ public class Cache {
 
     @SuppressWarnings("all")
     public static void removefromCache(final UUID uuid) {
-        if (pds.containsKey(uuid)) {
-            String name = pds.get(uuid).getName();
-            pds.remove(uuid);
-            uuids.remove(name);
+        PlayerData removed = pds.remove(uuid);
+        if (removed != null) {
+            String name = removed.getName();
+            uuids.remove(name, uuid);
+            uuids.remove(name.toLowerCase(), uuid);
         }
     }
 

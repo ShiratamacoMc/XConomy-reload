@@ -27,8 +27,10 @@ import java.math.BigDecimal;
 import java.util.UUID;
 
 public class PlayerData extends SyncData {
+    // Preserve the wire format used before balance became volatile.
+    private static final long serialVersionUID = 2869622227269922177L;
     private final String name;
-    private BigDecimal balance;
+    private volatile BigDecimal balance;
     private BigDecimal vbalance;
 
     public PlayerData(UUID uuid, String name, BigDecimal balance) {
